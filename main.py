@@ -6,12 +6,22 @@ Stdlib + PIL only. No network, no input files, no secrets.
 Reads MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR with /input / /output fallbacks
 and writes entry.png (1024x1024, PNG, well under 1 MiB).
 Drawn at 2048x2048 and downscaled with LANCZOS for a sharp, photographic feel.
+If Pillow is missing or the PIL path fails, a pure-stdlib fallback renderer
+draws the same scene and writes a valid entry.png instead of exiting 1.
 """
 import math
 import os
 import random
+import struct
+import traceback
+import zlib
 
-from PIL import Image, ImageDraw, ImageFilter
+try:
+    from PIL import Image, ImageDraw, ImageFilter
+    HAVE_PIL = True
+except Exception:  # Pillow missing/broken in the grader image: use fallback
+    Image = ImageDraw = ImageFilter = None
+    HAVE_PIL = False
 
 S = 2048                      # supersample canvas
 OUT = 1024                    # final size
@@ -250,13 +260,13 @@ def draw_head_base(img):
     # soft fluffy halo behind the head (blurred, slightly larger ellipse)
     halo = soft_ellipse(d, [cx - 585, cy - 515, cx + 585, cy + 505],
                         rgba(FUR_LIGHT, 210), blur=26)
-    paste(img, halo)
+    paste(lay, halo)
     # head
     d.ellipse([cx - 540, cy - 480, cx + 540, cy + 470], fill=rgba(FUR, 255))
     # forehead shading: soft darker top, lighter centre
     top = soft_ellipse(d, [cx - 420, cy - 470, cx + 420, cy - 60],
                        rgba(FUR_DARK, 70), blur=60)
-    paste(img, top)
+    paste(lay, top)
     # soft fur speckle over the forehead/cheeks only (kept off the muzzle)
     speckle(d, [cx - 480, cy - 420, cx + 480, cy + 40], 550,
             [FUR_DARK, FUR_LIGHT], 20, 60, 2, 5)
@@ -413,13 +423,260 @@ def draw_paws_and_props(img):
     paste(img, lay)
 
 
-# ---------------------------------------------------------------- main
-def main():
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
-    _ = in_dir  # no input files are needed; the picture is generated in code
-    os.makedirs(out_dir, exist_ok=True)
+# ---------------------------------------------------------------- pure-stdlib
+# Fallback renderer: used ONLY when Pillow cannot be imported or the PIL
+# path raises. Draws the same scene (orange tabby kitten in a basket) with
+# a tiny software rasterizer on a bytearray pixel buffer and encodes the PNG
+# with stdlib zlib + struct. No PIL, no network, no file reads.
+FB_W = FB_H = 1024
 
+
+def _fb_blend(buf, w, x, y, rgb, a):
+    if a <= 0 or x < 0 or y < 0 or x >= w or y >= FB_H:
+        return
+    i = (y * w + x) * 3
+    if a >= 255:
+        buf[i:i + 3] = bytes(rgb)
+    else:
+        inv = 255 - a
+        buf[i] = (buf[i] * inv + rgb[0] * a) // 255
+        buf[i + 1] = (buf[i + 1] * inv + rgb[1] * a) // 255
+        buf[i + 2] = (buf[i + 2] * inv + rgb[2] * a) // 255
+
+
+def _fb_span(buf, w, y, x0, x1, rgb, a=255):
+    if y < 0 or y >= FB_H or x1 < 0 or x0 >= w:
+        return
+    x0 = max(0, x0)
+    x1 = min(w - 1, x1)
+    if x1 < x0:
+        return
+    if a >= 255:
+        row = bytes(rgb) * (x1 - x0 + 1)
+        i = (y * w + x0) * 3
+        buf[i:i + len(row)] = row
+    else:
+        inv = 255 - a
+        for x in range(x0, x1 + 1):
+            i = (y * w + x) * 3
+            buf[i] = (buf[i] * inv + rgb[0] * a) // 255
+            buf[i + 1] = (buf[i + 1] * inv + rgb[1] * a) // 255
+            buf[i + 2] = (buf[i + 2] * inv + rgb[2] * a) // 255
+
+
+def _fb_ellipse(buf, w, cx, cy, rx, ry, rgb, a=255):
+    """Filled ellipse with a 1px feathered edge."""
+    if rx <= 0 or ry <= 0:
+        return
+    y0 = max(0, int(math.floor(cy - ry)))
+    y1 = min(FB_H - 1, int(math.ceil(cy + ry)))
+    for yy in range(y0, y1 + 1):
+        dy = (yy + 0.5 - cy) / ry
+        if abs(dy) >= 1.0:
+            continue
+        dx = rx * math.sqrt(1.0 - dy * dy)
+        x0f, x1f = cx - dx, cx + dx
+        lx, rx_ = int(math.floor(x0f)), int(math.floor(x1f))
+        _fb_span(buf, w, yy, lx + 1, rx_ - 1, rgb, a)
+        _fb_blend(buf, w, lx, yy, rgb, int(a * (lx + 1 - x0f)))
+        _fb_blend(buf, w, rx_, yy, rgb, int(a * (x1f - rx_)))
+
+
+def _fb_poly(buf, w, pts, rgb, a=255):
+    """Scanline-filled polygon (any shape, incl. rotated-ellipse outlines)."""
+    ys = [p[1] for p in pts]
+    y0 = max(0, int(min(ys)))
+    y1 = min(FB_H - 1, int(max(ys)))
+    n = len(pts)
+    for yy in range(y0, y1 + 1):
+        xs = []
+        for i in range(n):
+            x0, yy0 = pts[i]
+            x1, yy1 = pts[(i + 1) % n]
+            if (yy0 <= yy < yy1) or (yy1 <= yy < yy0):
+                t = (yy + 0.5 - yy0) / (yy1 - yy0)
+                xs.append(x0 + t * (x1 - x0))
+        xs.sort()
+        for k in range(0, len(xs) - 1, 2):
+            _fb_span(buf, w, yy, int(math.ceil(xs[k])),
+                     int(math.floor(xs[k + 1])), rgb, a)
+
+
+def _fb_rot_ellipse(buf, w, cx, cy, rx, ry, deg, rgb, a=255):
+    th = math.radians(deg)
+    ct, st = math.cos(th), math.sin(th)
+    pts = []
+    for i in range(48):
+        t = i / 48 * 2 * math.pi
+        x = rx * math.cos(t)
+        y = ry * math.sin(t)
+        pts.append((cx + x * ct - y * st, cy + x * st + y * ct))
+    _fb_poly(buf, w, pts, rgb, a)
+
+
+def _fb_line(buf, w, x0, y0, x1, y1, rgb, a=255, width=3):
+    steps = int(max(abs(x1 - x0), abs(y1 - y0))) + 1
+    r = width / 2.0
+    for i in range(steps + 1):
+        t = i / steps
+        _fb_ellipse(buf, w, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t,
+                    r, r, rgb, a)
+
+
+def _fb_arc(buf, w, cx, cy, r, a0, a1, rgb, a=255, width=5):
+    steps = 24
+    px = py = None
+    for i in range(steps + 1):
+        t = a0 + (a1 - a0) * i / steps
+        x, y = cx + r * math.cos(t), cy + r * math.sin(t)
+        if px is not None:
+            _fb_line(buf, w, px, py, x, y, rgb, a, width)
+        px, py = x, y
+
+
+def _fb_png(buf, w, h):
+    raw = bytearray()
+    stride = w * 3
+    for y in range(h):
+        raw.append(0)
+        raw += buf[y * stride:(y + 1) * stride]
+
+    def chunk(tag, data):
+        out = struct.pack(">I", len(data)) + tag + data
+        return out + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+            + chunk(b"IEND", b""))
+
+
+def fallback_render(path):
+    """Pure-stdlib renderer: same kitten-in-basket scene, 1024x1024 PNG."""
+    w = h = FB_W
+    buf = bytearray(w * h * 3)
+    cx = 512
+
+    # --- warm background: vertical gradient, cream centre -> amber edges
+    for y in range(h):
+        t = min(1.0, abs(y - 450) / 574.0)
+        _fb_span(buf, w, y, 0, w - 1, lerp(CREAM, WARM_BG_EDGE, t ** 1.5))
+    # sun glow, top-left
+    _fb_ellipse(buf, w, 240, 220, 340, 300, (255, 226, 160), 70)
+    # soft bokeh dots
+    rnd = random.Random(20261206)
+    for _ in range(22):
+        _fb_ellipse(buf, w, rnd.randint(60, 964), rnd.randint(60, 620),
+                    rnd.randint(14, 55), rnd.randint(14, 55),
+                    rnd.choice([(255, 220, 160), (255, 200, 120),
+                                (250, 180, 110), (255, 235, 190)]), 36)
+    # gentle vignette: dark translucent corners
+    for (vx, vy) in ((0, 0), (1023, 0), (0, 1023), (1023, 1023)):
+        _fb_ellipse(buf, w, vx, vy, 420, 380, (110, 55, 10), 40)
+
+    # --- basket: soft shadow, woven body, braided rim
+    _fb_ellipse(buf, w, cx, 955, 430, 46, (90, 45, 10), 90)
+    _fb_poly(buf, w, [(cx - 320, 645), (cx + 320, 645),
+                      (cx + 260, 950), (cx - 260, 950)], BASKET)
+    for r in range(9):
+        y0 = 659 + r * 31
+        _fb_line(buf, w, cx - 305 + r * 5, y0, cx + 305 - r * 5, y0,
+                 BASKET_DARK if r % 2 else BASKET_LIGHT, 90, 10)
+    for k in range(-5, 6):
+        _fb_line(buf, w, cx + k * 59, 655, cx + k * 55, 940,
+                 (120, 75, 30), 60, 6)
+    _fb_ellipse(buf, w, cx, 645, 350, 62, BASKET_DARK)
+    _fb_ellipse(buf, w, cx, 645, 320, 50, BASKET)
+    for k in range(26):
+        t = k / 26 * 2 * math.pi
+        _fb_ellipse(buf, w, cx + 334 * math.cos(t), 645 + 46 * math.sin(t),
+                    17, 13, BASKET_LIGHT if k % 2 == 0 else BASKET_DARK)
+    _fb_ellipse(buf, w, cx, 645, 306, 42, (96, 58, 28))
+    _fb_ellipse(buf, w, cx, 645, 280, 34, (70, 40, 12), 130)
+
+    # --- ears (tilted), pink inners
+    for side in (-1, 1):
+        ex = cx + side * 165
+        _fb_rot_ellipse(buf, w, ex, 215, 92, 150, side * -14, FUR)
+        _fb_rot_ellipse(buf, w, ex, 240, 52, 105, side * -14, PINK)
+        _fb_rot_ellipse(buf, w, ex, 265, 34, 75, side * -14, PINK_DARK)
+
+    # --- head: halo, face, forehead shading + tabby stripes, muzzle
+    _fb_ellipse(buf, w, cx, 440, 292, 255, FUR_LIGHT, 200)
+    _fb_ellipse(buf, w, cx, 440, 270, 235, FUR)
+    _fb_ellipse(buf, w, cx, 330, 210, 110, FUR_DARK, 60)
+    for dx, tilt in ((-75, -0.45), (-28, -0.18), (28, 0.18), (75, 0.45)):
+        _fb_line(buf, w, cx + dx, 300, cx + dx + tilt * 55, 365,
+                 FUR_DARK, 170, 12)
+    for side in (-1, 1):
+        for j, yy in enumerate((490, 520, 550)):
+            _fb_line(buf, w, cx + side * 165, yy,
+                     cx + side * 235, yy + 10 - j * 6, FUR_DEEP, 130, 7)
+    _fb_ellipse(buf, w, cx, 545, 118, 95, (247, 219, 178))
+    _fb_ellipse(buf, w, cx, 560, 85, 80, (247, 219, 178))
+
+    # --- eyes: big amber, slit pupils, catchlights
+    for side in (-1, 1):
+        ex, ey, r = cx + side * 125, 410, 54
+        _fb_ellipse(buf, w, ex, ey, r + 7, r + 5, (255, 250, 240))
+        _fb_ellipse(buf, w, ex, ey, r, r, IRIS_DARK)
+        _fb_ellipse(buf, w, ex, ey, int(r * 0.86), int(r * 0.86), IRIS)
+        _fb_ellipse(buf, w, ex, ey, int(r * 0.62), int(r * 0.62),
+                    (244, 178, 92))
+        _fb_ellipse(buf, w, ex, ey, int(r * 0.30), int(r * 0.70),
+                    (20, 12, 8))
+        _fb_ellipse(buf, w, ex - 22, ey - 26, 15, 15, (255, 255, 255))
+        _fb_ellipse(buf, w, ex + 24, ey + 24, 7, 7, (255, 255, 255), 220)
+
+    # --- nose, mouth, blush, whiskers
+    nx, ny = cx, 575
+    _fb_poly(buf, w, [(nx - 31, ny - 17), (nx + 31, ny - 17),
+                      (nx, ny + 29)], PINK_DARK)
+    _fb_ellipse(buf, w, nx, ny - 14, 31, 18, PINK)
+    _fb_ellipse(buf, w, nx - 16, ny - 18, 10, 7, (255, 255, 255), 200)
+    _fb_line(buf, w, nx - 36, ny + 28, nx - 4, ny + 48, (120, 60, 40),
+             230, 5)
+    _fb_line(buf, w, nx + 4, ny + 48, nx + 36, ny + 28, (120, 60, 40),
+             230, 5)
+    for side in (-1, 1):
+        _fb_ellipse(buf, w, cx + side * 165, 545, 45, 32,
+                    (250, 150, 140), 90)
+        for j, (dy, droop) in enumerate(((75, 13), (95, 26), (115, 42))):
+            _fb_line(buf, w, cx + side * 90, 440 + dy,
+                     cx + side * 270, 440 + dy - 20 + droop,
+                     (255, 255, 255), 235, 3)
+
+    # --- paws on the rim, flower, yarn ball
+    for side in (-1, 1):
+        px, py = cx + side * 150, 650
+        _fb_ellipse(buf, w, px, py, 75, 52, FUR)
+        for k in (-1, 0, 1):
+            _fb_line(buf, w, px + k * 26, py + 9, px + k * 26, py + 44,
+                     FUR_DEEP, 190, 4)
+            _fb_ellipse(buf, w, px + k * 26, py + 40, 10, 9,
+                        (244, 170, 175))
+    fx, fy = cx + 215, 235
+    for k in range(5):
+        t = k / 5 * 2 * math.pi - math.pi / 2
+        _fb_ellipse(buf, w, fx + 26 * math.cos(t), fy + 26 * math.sin(t),
+                    21, 21, (252, 170, 190))
+    _fb_ellipse(buf, w, fx, fy, 15, 15, (255, 214, 90))
+    _fb_ellipse(buf, w, fx, fy, 7, 7, (230, 160, 40))
+    yx, yy, yr = 790, 900, 44
+    _fb_ellipse(buf, w, yx, yy, yr, yr, (232, 120, 130))
+    for k in range(6):
+        t0 = -1.0 + k * 0.45
+        _fb_arc(buf, w, yx, yy, yr, t0, t0 + 1.6, (150, 45, 65), 250, 7)
+
+    with open(path, "wb") as f:
+        f.write(_fb_png(buf, w, h))
+    if os.path.getsize(path) < 1000:
+        raise RuntimeError("fallback PNG suspiciously small")
+    return path
+
+# ---------------------------------------------------------------- main
+def render_pil(out_dir):
+    """Primary PIL renderer; returns the written path."""
     img = make_background()
     draw_basket(img)
     draw_ears(img)
@@ -435,8 +692,36 @@ def main():
     img = img.convert("RGB").resize((OUT, OUT), Image.LANCZOS)
     path = os.path.join(out_dir, "entry.png")
     img.save(path, "PNG", optimize=True)
-    print("wrote", path, img.size)
+    return path
+
+
+def main():
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
+    _ = in_dir  # no input files are needed; the picture is generated in code
+    path = os.path.join(out_dir, "entry.png")
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+        if not HAVE_PIL:
+            raise RuntimeError("Pillow unavailable; using stdlib fallback")
+        path = render_pil(out_dir)
+    except Exception:
+        # Any failure in the primary path (missing/broken Pillow, an
+        # environment quirk in the grader sandbox, ...) must not kill the
+        # run: fall back to the pure-stdlib renderer.
+        traceback.print_exc()
+        try:
+            fallback_render(path)
+        except Exception:
+            traceback.print_exc()
+            return 1
+    try:
+        os.chmod(path, 0o644)
+    except OSError:
+        pass
+    print("wrote", path)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
